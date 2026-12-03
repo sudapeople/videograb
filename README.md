@@ -63,7 +63,9 @@ brew install yt-dlp ffmpeg deno
 
 그 밖의 동작
 
-- 클립보드에 링크가 여러 개면 모두 동시에 받는다
+- 클립보드에 링크가 여러 개면 한꺼번에 줄에 세운다. 동시에 받는 개수는 설정의 "동시 받기"(기본 3개)를 따르고,
+  넘치는 것은 "대기 중" 으로 기다렸다가 차례로 받는다. 인터넷이 느리면 1~2개로 줄인다
+- 받는 중에 앱을 끝내거나 앱이 강제 종료돼도, 다시 켜면 받다 만 항목부터 이어서 받는다
 - `watch?v=...&list=...` 처럼 재생목록이 붙은 링크도 그 영상 하나만 받는다
 - 이미 받은 파일이 있으면 다시 받지 않고 바로 "완료" 로 표시한다
 - 취소하면 받던 조각(`.part`)은 남는다. "다시 받기" 를 누르면 이어서 받는다
@@ -97,6 +99,7 @@ brew install yt-dlp ffmpeg deno
 앱 메뉴의 "설정…" (`⌘,`) 또는 툴바의 톱니바퀴.
 
 - 저장 위치 : 주소를 붙여넣어 받는 영상을 저장하는 곳
+- 동시 받기 : 한 번에 받는 개수 1~5개 (기본값 3개). 인터넷이 느리면 줄인다
 - 새 영상 확인 : 15분, 30분(기본값), 1시간, 3시간마다 또는 "자동으로 확인 안 함"
 - 상단바에서 계속 실행, 로그인할 때 자동으로 실행, 채널 영상을 받으면 알림 (모두 기본값 꺼짐. 아래 참고)
 - 앱 업데이트 : 새 버전이 있으면 알림(기본값), 자동으로 설치, 확인 안 함 (아래 참고)
@@ -127,6 +130,8 @@ brew install yt-dlp ffmpeg deno
 - 상단바 메뉴 : 지금 상태(받는 중 개수, 마지막 확인 시각), VideoGrab 열기, 채널 관리, 지금 새 영상 확인,
   최근 받은 영상(누르면 Finder 에서 보여 줌), 설정, 종료
 - 받는 중에는 아이콘이 채워진 모양으로 바뀐다
+- 아이콘을 두 번 누르면 VideoGrab 창이 열린다. 한 번 누르면 메뉴가 뜨는데, 두 번째 클릭을 기다리느라
+  조금(시스템 더블클릭 간격, 최대 0.5초) 늦게 뜬다
 - "로그인할 때 자동으로 실행" 을 같이 켜면 로그인할 때 창 없이 상단바로 시작한다.
   macOS 의 로그인 항목(시스템 설정 > 일반 > 로그인 항목)에 등록되고, 끄면 지워진다
 - "채널 영상을 받으면 알림" 을 켜면 새 영상을 받았을 때, 전체 받기를 마쳤을 때, 받지 못했을 때 알림을 낸다
@@ -145,6 +150,7 @@ brew install yt-dlp ffmpeg deno
 - 앱이 강제 종료되거나 죽어서 yt-dlp 가 남았으면, 다음에 켤 때 찾아서 멈춘다
 - 채널 확인에는 시간 제한(2분)이 있어, 응답 없는 서버에 매달린 프로세스가 남지 않는다
 - 끝난 항목은 최근 200개만 목록에 남긴다
+- 받는 중·대기 중인 항목은 데이터 폴더의 `queue.json` 에 적어 두고, 다 받으면 지운다
 - 업데이트 확인은 하루에 한 번만 깨어나고, 꺼 두면 돌지 않는다. 설치할 때 쓴 임시 파일은 끝나면 지운다
 
 ## 필요한 것
@@ -207,7 +213,7 @@ videograb/
 │   ├── social-preview.png               GitHub 대표 이미지 (링크 공유 때 표시)
 │   └── screenshots/                     README 용 화면
 ├── src/
-│   ├── VideoGrab.swift       앱 전체 (SwiftUI, 약 1500줄)
+│   ├── VideoGrab.swift       앱 전체 (SwiftUI, 약 1800줄)
 │   └── Info.plist
 ├── scripts/
 │   ├── build.sh              빌드·설치·릴리스 zip
@@ -272,7 +278,9 @@ brew install yt-dlp ffmpeg deno
 
 Other behavior
 
-- Several links on the clipboard are downloaded at the same time
+- Several links on the clipboard are queued together. How many download at once follows "동시 받기" (Simultaneous downloads,
+  default 3) in Settings, and the rest wait as "대기 중" (Waiting). On a slow connection, lower it to 1 or 2
+- If you quit while downloading, or the app is killed, the next launch resumes the unfinished items
 - A link with a playlist attached (`watch?v=...&list=...`) downloads only that one video
 - If the file already exists, it is not downloaded again and is shown as done right away
 - Cancelling keeps the partial file (`.part`). Press retry to resume
@@ -306,6 +314,7 @@ Channels are managed in their own window, "채널 관리" (Channels). Open it wi
 "설정…" in the app menu (`⌘,`) or the gear button in the toolbar.
 
 - Save location : where pasted videos are saved
+- Simultaneous downloads : 1 to 5 at once (default 3). Lower it on a slow connection
 - New upload check : every 15 minutes, 30 minutes (default), 1 hour, 3 hours, or never
 - Keep running in the menu bar, launch at login, notify on channel downloads (all off by default, see below)
 - App updates : notify when a new version is out (default), install automatically, or never check (see below)
@@ -337,6 +346,8 @@ turn on "상단바에서 계속 실행" (Keep running in the menu bar) in Settin
 - Menu : current status (active downloads, last check time), open VideoGrab, Channels, check now,
   recent downloads (click to reveal in Finder), Settings, Quit
 - The icon is filled while something is downloading
+- Double-click the icon to open the VideoGrab window. A single click opens the menu after a short wait
+  (the system double-click interval, at most 0.5 seconds) for a possible second click
 - With "로그인할 때 자동으로 실행" (Launch at login) also on, the app starts in the menu bar without a window at login.
   It is registered as a macOS login item (System Settings > General > Login Items) and removed when you turn it off
 - "채널 영상을 받으면 알림" (Notify on channel downloads) posts a notification when a new upload is downloaded,
@@ -356,6 +367,7 @@ Automatic downloads run only while the app is running, and nothing runs when the
 - If the app was killed or crashed and left a yt-dlp behind, the next launch finds and stops it
 - A channel check has a time limit (2 minutes), so no process hangs on a silent server
 - Only the latest 200 finished items are kept in the list
+- Active and waiting items are recorded in `queue.json` in the data folder, which is removed when everything is done
 - The update check wakes once a day and does not run when turned off. Temporary files used for an install are removed afterwards
 
 ### Requirements

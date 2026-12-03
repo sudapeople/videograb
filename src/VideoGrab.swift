@@ -3,6 +3,7 @@ import AppKit
 import ServiceManagement
 import UserNotifications
 import CryptoKit
+import os
 
 // 저장 위치 기본값. 사용자가 바꾸면 UserDefaults "outputDir" 에 남는다.
 let defaultOutputDir = FileManager.default.homeDirectoryForCurrentUser
@@ -82,22 +83,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        DownloadStore.sweepOrphans()
-        // 창이 열리고 닫힐 때마다 Dock 아이콘을 맞춘다. 닫힌 뒤의 상태를 봐야 해서 한 박자 늦춘다.
+        StatusItemController.shared.update()
+        // 창이 열리고 닫힐 때마다 Dock 아이콘을 맞춘다. 닫히는 창은 닫는 효과가 끝날 때까지 아직 보이는
+        // 상태로 남을 수 있어, 그 창은 직접 빼고 센다. 여러 창을 잇달아 닫아도 마지막에 Dock 아이콘이 숨는다.
         for name in [NSWindow.willCloseNotification, NSWindow.didBecomeKeyNotification] {
-            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
-                DispatchQueue.main.async { MainActor.assumeIsolated { AppDelegate.updateDockIcon() } }
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { note in
+                let closing = name == NSWindow.willCloseNotification ? note.object as? NSWindow : nil
+                DispatchQueue.main.async { MainActor.assumeIsolated { AppDelegate.updateDockIcon(closing: closing) } }
             }
-        }
-        if DownloadStore.launchedHidden {
-            DispatchQueue.main.async { NSApp.windows.filter(\.canBecomeMain).forEach { $0.close() } }
         }
     }
 
     /// "상단바에서 계속 실행" 일 때 창이 하나도 없으면 Dock 아이콘을 숨기고, 창이 있으면 보인다.
-    @MainActor static func updateDockIcon() {
+    @MainActor static func updateDockIcon(closing: NSWindow? = nil) {
         if NSApp.isHidden { return }
-        let hasWindow = NSApp.windows.contains { ($0.isVisible || $0.isMiniaturized) && $0.canBecomeMain }
+        let hasWindow = NSApp.windows.contains { $0 !== closing && ($0.isVisible || $0.isMiniaturized) && $0.canBecomeMain }
         let keep = UserDefaults.standard.bool(forKey: "keepInMenuBar")
         let wanted: NSApplication.ActivationPolicy = hasWindow || !keep ? .regular : .accessory
         if NSApp.activationPolicy() != wanted { NSApp.setActivationPolicy(wanted) }
@@ -121,7 +121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "받는 중인 항목이 \(active)개 있습니다. 끝낼까요?"
-        alert.informativeText = "끝내면 받기를 멈춥니다. 받던 영상은 다음에 이어서 받습니다."
+        alert.informativeText = "끝내면 받기를 멈춥니다. 다음에 VideoGrab 을 켜면 받던 영상부터 이어서 받습니다."
         alert.addButton(withTitle: "끝내기")
         alert.addButton(withTitle: "취소")
         return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
@@ -132,8 +132,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct VideoGrabApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var store = DownloadStore.shared
-    @AppStorage("keepInMenuBar") private var keepInMenuBar = false
-
     init() {
         // ./scripts/build.sh 가 빌드 직후 돌리는 자체 점검
         if CommandLine.arguments.contains("--selftest") { DownloadStore.selfTest(); exit(0) }
@@ -186,13 +184,6 @@ struct VideoGrabApp: App {
         Settings {
             SettingsView(store: store)
         }
-
-        // 설정의 "상단바에서 계속 실행" 을 켰을 때만 상단바에 아이콘을 둔다
-        MenuBarExtra(isInserted: $keepInMenuBar) {
-            MenuBarMenu(store: store)
-        } label: {
-            Image(systemName: store.items.contains(where: \.isActive) ? "arrow.down.circle.fill" : "arrow.down.circle")
-        }
     }
 }
 
@@ -229,6 +220,26 @@ final class DownloadItem: Identifiable {
         self.folder = folder
         self.archive = archive
         self.batchName = batchName
+    }
+
+    /// 앱을 다시 켤 때 이어서 받으려고 남겨 두는 내용
+    struct Saved: Codable {
+        let url: String
+        let folder: String?
+        let archive: String?
+        let batchName: String?
+        let channelName: String?
+        let title: String?
+    }
+
+    var saved: Saved {
+        Saved(url: url, folder: folder, archive: archive, batchName: batchName, channelName: channelName, title: title)
+    }
+
+    convenience init(_ saved: Saved) {
+        self.init(url: saved.url, folder: saved.folder, archive: saved.archive, batchName: saved.batchName)
+        channelName = saved.channelName
+        title = saved.title
     }
 
     func handle(_ line: String) {
@@ -284,18 +295,73 @@ final class DownloadStore {
             return finished > 200
         }
         items.insert(item, at: 0)
-        if item.isAuto {
-            item.status = .waiting
-            startNextAuto()
-        } else {
-            run(item)
+        item.status = .waiting
+        startNext()
+    }
+
+    // MARK: 이어서 받기
+
+    static var queueFile: URL { dataDir.appendingPathComponent("queue.json") }
+
+    /// 받는 중·대기 중인 항목을 파일에 적어 둔다. 앱이 끝나거나 죽어도 다시 켜면 이어서 받는다.
+    /// 항목이 들어오거나 끝나거나 취소될 때 부른다.
+    func saveQueue() {
+        // 끝내는 중에는 멈추면서 "실패" 로 바뀌는 항목이 있어, 멈추기 전에 적은 내용을 지킨다
+        if shuttingDown { return }
+        let active = items.filter(\.isActive).reversed().map(\.saved)   // 오래된 것부터
+        if active.isEmpty {
+            try? FileManager.default.removeItem(at: Self.queueFile)
+        } else if let data = try? JSONEncoder().encode(Array(active)) {
+            try? data.write(to: Self.queueFile, options: .atomic)
         }
     }
 
-    /// 자동 받기는 한 번에 하나씩. 받는 중인 것이 없으면 가장 오래 기다린 항목을 시작한다.
-    private func startNextAuto() {
-        if items.contains(where: { $0.isAuto && $0.status == .running }) { return }
-        if let next = items.last(where: { $0.isAuto && $0.status == .waiting }) { run(next) }
+    /// 지난 실행에서 받다 만 항목을 다시 줄에 세운다. yt-dlp 가 받던 조각(.part)부터 이어 받고,
+    /// 채널 전체 받기는 기록 파일 덕에 받은 영상을 건너뛴다.
+    private func restoreQueue() {
+        guard let data = try? Data(contentsOf: Self.queueFile),
+              let saved = try? JSONDecoder().decode([DownloadItem.Saved].self, from: data), !saved.isEmpty else { return }
+        for entry in saved {
+            let item = DownloadItem(entry)
+            item.status = .waiting
+            items.insert(item, at: 0)
+            // 자동 받기 영상은 다음 새 영상 확인 때 또 줄에 서지 않게 표시해 둔다
+            if item.isAuto, let id = URLComponents(string: item.url)?.queryItems?.first(where: { $0.name == "v" })?.value {
+                attempted.insert(id)
+            }
+        }
+        restoredCount = saved.count
+        // 거둔 옛 프로세스가 완전히 끝날 틈을 주고 시작한다
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            startNext()
+        }
+    }
+
+    private var shuttingDown = false
+    private(set) var restoredCount = 0      // 이번 실행에서 이어 받으려고 되살린 항목 수
+
+    /// 동시에 받는 개수 (설정의 "동시 받기"). 인터넷이 느리면 줄인다. 기본값 3
+    static var maxDownloads: Int {
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: "maxDownloads") == nil ? 3 : max(1, defaults.integer(forKey: "maxDownloads"))
+    }
+
+    /// 빈자리가 있으면 가장 오래 기다린 항목부터 시작한다. 받기가 끝나거나 취소될 때,
+    /// 항목이 들어올 때, 설정을 바꿀 때 부른다. 채널 새 영상(자동 받기)은 그중에서도 한 번에 하나씩.
+    func startNext() {
+        defer { saveQueue() }
+        while items.filter({ $0.status == .running }).count < Self.maxDownloads {
+            let autoRunning = items.contains { $0.isAuto && $0.status == .running }
+            guard let next = items.last(where: { $0.status == .waiting && !($0.isAuto && autoRunning) }) else { return }
+            run(next)
+        }
+    }
+
+    /// 실패·취소한 항목을 다시 줄에 세운다
+    func retry(_ item: DownloadItem) {
+        item.status = .waiting
+        startNext()
     }
 
     static func extractURLs(_ text: String) -> [String] {
@@ -405,7 +471,7 @@ final class DownloadStore {
             }
             item.finish(p.terminationStatus)
             announce(item)
-            startNextAuto()
+            startNext()
             installIfDeferred()
         }
     }
@@ -459,7 +525,7 @@ final class DownloadStore {
     func cancel(_ item: DownloadItem) {
         item.status = .cancelled
         if let p = item.process { Self.stop(p) }
-        startNextAuto()
+        startNext()
     }
 
     func clearFinished() {
@@ -503,6 +569,8 @@ final class DownloadStore {
 
     /// 앱을 끝낼 때: 예약과 돌고 있는 yt-dlp 를 모두 멈춘다. 뒤에 남는 프로세스가 없게 한다.
     func shutdown() {
+        saveQueue()     // 받던 항목은 멈추기 전에 적어 둔다. 다음에 켜면 이어서 받는다
+        shuttingDown = true
         watchTask?.cancel()
         updateTask?.cancel()
         appFileCheck?.cancel()
@@ -672,6 +740,9 @@ final class DownloadStore {
     }
 
     init() {
+        // 지난 실행이 강제 종료로 남긴 yt-dlp 를 먼저 거둔다. 같은 조각 파일을 두 프로세스가 쓰지 않게.
+        Self.sweepOrphans()
+        restoreQueue()
         scheduleWatch()
         scheduleUpdateCheck()
         watchAppFile()
@@ -1061,6 +1132,9 @@ final class DownloadStore {
         precondition(!shouldRetryWithBrowser(code: 1, status: .cancelled, isChannel: false, already: false))
         precondition(!shouldRetryWithBrowser(code: 1, status: .running, isChannel: true, already: false))
         precondition(!shouldRetryWithBrowser(code: 1, status: .running, isChannel: false, already: true))
+        let saved = DownloadItem.Saved(url: "u", folder: "f", archive: "a", batchName: nil, channelName: "c", title: "t")
+        let back = DownloadItem(try! JSONDecoder().decode(DownloadItem.Saved.self, from: JSONEncoder().encode(saved)))
+        precondition(back.url == "u" && back.archive == "a" && back.isAuto && back.channelName == "c" && back.title == "t")
         precondition(isNewer("1.10", than: "1.9") && isNewer("2.0", than: "1.99") && !isNewer("1.3", than: "1.3"))
         var channel = Channel(id: "UCx", name: "x", url: "u", folder: "f", baseline: [], addedAt: .now)
         precondition(channel.autoKinds == Set(Kind.allCases))    // 기록이 없으면 모두 켜짐
@@ -1097,6 +1171,23 @@ struct ContentView: View {
             footer
         }
         .frame(minWidth: 520, minHeight: 300)
+        .onAppear {
+            StatusItemController.openWindow = { openWindow(id: $0) }
+            // 로그인 때처럼 창 없이 시작하는 경우: 창이 한 번 떠서 위의 창 여는 동작을 받아 둔 뒤 닫는다.
+            // 이렇게 해야 나중에 상단바 아이콘으로 창을 열 수 있다.
+            if StatusItemController.closeOnFirstAppear {
+                StatusItemController.closeOnFirstAppear = false
+                DispatchQueue.main.async { NSApp.windows.filter(\.canBecomeMain).forEach { $0.close() } }
+            }
+        }
+        .safeAreaInset(edge: .top) {
+            if store.restoredCount > 0 && store.items.contains(where: \.isActive) {
+                Text("지난번에 받다 만 \(store.restoredCount)개를 이어서 받습니다")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity).padding(.vertical, 6)
+                    .background(.bar)
+            }
+        }
         // 채널 주소를 붙여넣었으면 채널 관리 창을 열어 추가 창을 띄운다
         .onChange(of: store.addDraft?.id) { _, id in
             if id != nil { openWindow(id: "channels") }
@@ -1151,45 +1242,149 @@ func pickFolder(startingAt path: String) -> String? {
     return panel.runModal() == .OK ? panel.url?.path : nil
 }
 
-// MARK: 상단바 메뉴
+// MARK: 상단바 아이콘
 
-struct MenuBarMenu: View {
-    let store: DownloadStore
-    @Environment(\.openWindow) private var openWindow
-    @Environment(\.openSettings) private var openSettings
+/// 설정의 "상단바에서 계속 실행" 을 켰을 때 상단바에 두는 아이콘.
+/// 한 번 누르면 메뉴, 두 번 누르면 VideoGrab 창을 연다.
+@MainActor
+final class StatusItemController: NSObject {
+    static let shared = StatusItemController()
+    /// SwiftUI 창을 여는 동작. 창이 처음 뜰 때 넣어 둔다 (AppKit 에서는 SwiftUI 창을 바로 열 수 없다)
+    static var openWindow: ((String) -> Void)?
+    static var closeOnFirstAppear = DownloadStore.launchedHidden
 
-    var body: some View {
-        Text(store.statusLine)
-        Divider()
-        Button("VideoGrab 열기") { show { openWindow(id: "main") } }
-        Button("채널 관리") { show { openWindow(id: "channels") } }
-        Button("지금 새 영상 확인") { Task { await store.checkAll() } }
-            .disabled(store.channels.isEmpty)
-        if !store.recentDone.isEmpty {
-            Divider()
-            Text("최근 받은 영상")
-            ForEach(store.recentDone) { item in
-                Button(String((item.title ?? "받은 영상").prefix(40))) {
-                    if let path = item.filePath {
-                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
-                    }
-                }
-            }
+    private var item: NSStatusItem?
+    private var pendingMenu: DispatchWorkItem?   // 한 번 누른 뒤 두 번째 클릭을 기다리는 메뉴
+    private let log = Logger(subsystem: "com.sudapeople.videograb", category: "statusitem")
+
+    /// 설정에 맞춰 아이콘을 만들거나 없앤다. 켤 때와 설정을 바꿀 때 부른다.
+    func update() {
+        let want = UserDefaults.standard.bool(forKey: "keepInMenuBar")
+        if want, item == nil {
+            let it = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+            it.button?.target = self
+            it.button?.action = #selector(clicked)
+            it.button?.sendAction(on: [.leftMouseUp])
+            it.button?.toolTip = "VideoGrab · 두 번 누르면 창 열기"
+            item = it
+            refreshIcon()
+        } else if !want, let it = item {
+            pendingMenu?.cancel()
+            pendingMenu = nil
+            NSStatusBar.system.removeStatusItem(it)
+            item = nil
         }
-        Divider()
-        if let release = store.newRelease {
-            Button("새 버전 \(release.version) 설치") { Task { await store.installUpdate(automatic: false) } }
-        }
-        Button("설정…") { show { openSettings() } }
-        Divider()
-        Button("VideoGrab 종료") { NSApp.terminate(nil) }
     }
 
-    // 창 없이 상단바에만 있을 때는 Dock 아이콘이 없는 상태라, 먼저 보통 앱으로 돌린 뒤 창을 연다
-    private func show(_ open: () -> Void) {
+    /// 받는 중이면 채워진 아이콘. 받기 상태가 바뀔 때만 다시 그린다 (타이머 없음).
+    private func refreshIcon() {
+        guard let button = item?.button else { return }
+        let active = withObservationTracking {
+            DownloadStore.shared.items.contains(where: \.isActive)
+        } onChange: {
+            Task { @MainActor in StatusItemController.shared.refreshIcon() }
+        }
+        let image = NSImage(systemSymbolName: active ? "arrow.down.circle.fill" : "arrow.down.circle",
+                            accessibilityDescription: "VideoGrab")
+        image?.isTemplate = true
+        button.image = image
+    }
+
+    @objc private func clicked() {
+        // 요즘 macOS 는 상단바 아이콘을 따로 떨어진 화면 조각에서 돌려, 앱이 받는 클릭에 몇 번째 클릭인지
+        // (clickCount) 가 들어오지 않는다. 그래서 클릭 사이 간격을 직접 잰다: 첫 클릭 뒤 시스템 더블클릭
+        // 간격 안에 다시 누르면 두 번 클릭, 그 안에 안 누르면 한 번 클릭(메뉴)이다.
+        if let waiting = pendingMenu {
+            waiting.cancel()
+            pendingMenu = nil
+            log.notice("상단바 아이콘 두 번 클릭: 창 열기")
+            open("main")
+            return
+        }
+        let work = DispatchWorkItem { MainActor.assumeIsolated { StatusItemController.shared.showMenu() } }
+        pendingMenu = work
+        // ponytail: 시스템 더블클릭 간격이 길게 잡혀 있어도(예: 1.1초) 메뉴가 늦게 뜨지 않게 0.5초에서 자른다.
+        // 0.5초보다 천천히 두 번 누르면 메뉴가 뜬다.
+        DispatchQueue.main.asyncAfter(deadline: .now() + min(NSEvent.doubleClickInterval, 0.5), execute: work)
+    }
+
+    private func showMenu() {
+        pendingMenu = nil
+        guard let item else { return }
+        item.menu = buildMenu()
+        item.button?.performClick(nil)   // 메뉴를 열고 닫힐 때까지 기다린다
+        item.menu = nil                  // 다음 클릭도 clicked 로 오게 한다
+    }
+
+    private func buildMenu() -> NSMenu {
+        let store = DownloadStore.shared
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        func add(_ title: String, enabled: Bool = true, _ action: Selector? = nil, _ object: Any? = nil) {
+            let it = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            it.target = self
+            it.isEnabled = enabled && action != nil
+            it.representedObject = object
+            menu.addItem(it)
+        }
+        add(store.statusLine)
+        menu.addItem(.separator())
+        add("VideoGrab 열기", #selector(openMain))
+        add("채널 관리", #selector(openChannels))
+        add("지금 새 영상 확인", enabled: !store.channels.isEmpty, #selector(checkNow))
+        if !store.recentDone.isEmpty {
+            menu.addItem(.separator())
+            add("최근 받은 영상")
+            for done in store.recentDone {
+                add(String((done.title ?? "받은 영상").prefix(40)), #selector(reveal(_:)), done.filePath)
+            }
+        }
+        menu.addItem(.separator())
+        if let release = store.newRelease {
+            add("새 버전 \(release.version) 설치", #selector(installUpdate))
+        }
+        add("설정…", #selector(openSettings))
+        menu.addItem(.separator())
+        add("VideoGrab 종료", #selector(quit))
+        return menu
+    }
+
+    /// 창 없이 상단바에만 있을 때는 Dock 아이콘이 없는 상태라, 먼저 보통 앱으로 돌린 뒤 창을 연다
+    func open(_ id: String) {
         NSApp.setActivationPolicy(.regular)
-        open()
         NSApp.activate(ignoringOtherApps: true)
+        if let open = Self.openWindow {
+            log.notice("창 열기 \(id, privacy: .public): SwiftUI openWindow")
+            open(id)
+            return
+        }
+        // 이번 실행에서 창이 한 번도 뜨지 않아 SwiftUI 창 여는 동작을 아직 못 받았다.
+        // Dock 아이콘을 누른 것과 같은 "다시 열기" 처리를 직접 부르면 SwiftUI 가 첫 창(VideoGrab)을 연다.
+        // 그 창이 뜨면서 openWindow 가 채워지므로, 다른 창이면 그다음에 연다.
+        // 그래도 못 받았으면 Finder 에서 이 앱을 다시 연 것처럼 요청한다. 켜져 있는 앱에는 "다시 열기" 로
+        // 전달되고, 보이는 창이 없으면 SwiftUI 가 첫 창(VideoGrab)을 연다.
+        log.notice("창 열기 \(id, privacy: .public): 앱 다시 열기 요청으로")
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config) { _, _ in
+            guard id != "main" else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { MainActor.assumeIsolated { StatusItemController.openWindow?(id) } }
+        }
+    }
+
+    @objc private func openMain() { open("main") }
+    @objc private func openChannels() { open("channels") }
+    @objc private func checkNow() { Task { await DownloadStore.shared.checkAll() } }
+    @objc private func installUpdate() { Task { await DownloadStore.shared.installUpdate(automatic: false) } }
+    @objc private func quit() { NSApp.terminate(nil) }
+    @objc private func reveal(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+    @objc private func openSettings() {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
     }
 }
 
@@ -1199,6 +1394,7 @@ struct SettingsView: View {
     let store: DownloadStore
     @AppStorage("outputDir") private var outputDir = defaultOutputDir
     @AppStorage("checkMinutes") private var checkMinutes = 30
+    @AppStorage("maxDownloads") private var maxDownloads = 3
     @AppStorage("keepInMenuBar") private var keepInMenuBar = false
     @AppStorage("notifyNew") private var notifyNew = false
     @AppStorage("updateMode") private var updateMode = 1
@@ -1241,11 +1437,17 @@ struct SettingsView: View {
                         if let path = pickFolder(startingAt: outputDir) { outputDir = path }
                     }
                 }
+                Picker("동시 받기", selection: $maxDownloads) {
+                    ForEach(1...5, id: \.self) { n in
+                        Text(n == 1 ? "1개 (하나씩 차례로)" : "\(n)개").tag(n)
+                    }
+                }
             } header: {
                 Text("영상 받기")
             } footer: {
-                Text("주소를 붙여넣어 받는 영상을 저장하는 곳입니다. 채널 영상은 채널마다 정한 폴더에 저장합니다.")
+                Text("저장 위치는 주소를 붙여넣어 받는 영상을 저장하는 곳입니다. 채널 영상은 채널마다 정한 폴더에 저장합니다. 동시 받기를 넘는 항목은 \"대기 중\" 으로 기다렸다가 차례로 받습니다. 인터넷이 느리면 1~2개로 줄이세요.")
             }
+            .onChange(of: maxDownloads) { store.startNext() }
             Section {
                 Picker("새 영상 확인", selection: $checkMinutes) {
                     Text("15분마다").tag(15)
@@ -1271,7 +1473,10 @@ struct SettingsView: View {
             } footer: {
                 Text(note ?? "상단바에서 계속 실행을 켜면 창을 모두 닫아도 상단바 아이콘으로 남아 새 영상을 확인합니다. Dock 아이콘은 창이 열려 있을 때만 보입니다. 끄면 창을 닫을 때 앱이 끝납니다. 둘 다 켜면 로그인할 때 창 없이 상단바로 시작합니다.")
             }
-            .onChange(of: keepInMenuBar) { AppDelegate.updateDockIcon() }
+            .onChange(of: keepInMenuBar) {
+                StatusItemController.shared.update()
+                AppDelegate.updateDockIcon()
+            }
             .onChange(of: notifyNew) { _, on in if on { requestNotifications() } }
             Section {
                 Picker("앱 업데이트", selection: $updateMode) {
@@ -1581,7 +1786,7 @@ struct ItemRow: View {
                 }
                 .labelStyle(.iconOnly).buttonStyle(.borderless)
             case .failed, .cancelled:
-                Button("다시 받기", systemImage: "arrow.clockwise") { store.run(item) }
+                Button("다시 받기", systemImage: "arrow.clockwise") { store.retry(item) }
                     .labelStyle(.iconOnly).buttonStyle(.borderless)
             }
         }
