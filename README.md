@@ -71,6 +71,19 @@ brew install yt-dlp ffmpeg deno
 - 취소하면 받던 조각(`.part`)은 남는다. "다시 받기" 를 누르면 이어서 받는다
 - 링크가 없으면 경고음만 난다
 - 그 밖에 yt-dlp 가 지원하는 사이트(치지직, 트위치 등)도 그대로 된다
+
+### m3u8 (HLS)
+
+여러 조각으로 쪼개진 m3u8 영상을 받아 mp4 파일 하나로 합친다.
+
+- m3u8 주소 : 다른 영상처럼 복사해 `⌘V`. 화질이 여러 개면 가장 좋은 것을 고른다
+- m3u8 파일 : 내 맥에 있는 `.m3u8`·`.m3u` 파일을 창에 끌어다 놓거나 "파일 > m3u8 파일 열기…"(`⌘O`)로 연다.
+  조각·하위 목록·암호 키가 파일 기준 상대 경로여도 따라간다
+- 파일 이름 : m3u8 은 제목이 없어 주소 끝의 이름(`master`, `index` 등)을 쓰고, 겹치지 않게 받기 시작한 시각을 붙인다
+  (`master 20261205-010054.mp4`)
+- 흔한 AES-128 암호화는 풀지만, DRM 으로 보호된 영상(넷플릭스 등)은 받지 못한다
+- 생방송 m3u8 은 끝이 없어 방송이 끝날 때까지 받는다. 취소하면 멈춘다
+- 브라우저에서 링크를 창에 끌어다 놓아도 붙여넣기와 똑같이 받는다
 - 그냥 받기에 실패하면 크롬에 로그인된 쿠키를 쓰고 크롬인 척 접속해 한 번 더 받는다. 로그인해야 보이는 영상, 봇 차단 사이트도 이렇게 받힌다
   (처음 한 번 macOS 가 키체인의 "Chrome Safe Storage" 접근을 묻는다. "항상 허용" 을 누르면 다음부터 묻지 않는다)
 - 재생 버튼을 누르거나 광고가 끝나야 영상 주소가 생기는 페이지는 받지 못한다 (페이지를 읽기만 하고 실행하지는 않는다)
@@ -213,7 +226,7 @@ videograb/
 │   ├── social-preview.png               GitHub 대표 이미지 (링크 공유 때 표시)
 │   └── screenshots/                     README 용 화면
 ├── src/
-│   ├── VideoGrab.swift       앱 전체 (SwiftUI, 약 1800줄)
+│   ├── VideoGrab.swift       앱 전체 (SwiftUI, 약 1950줄)
 │   └── Info.plist
 ├── scripts/
 │   ├── build.sh              빌드·설치·릴리스 zip
@@ -286,6 +299,19 @@ Other behavior
 - Cancelling keeps the partial file (`.part`). Press retry to resume
 - If the clipboard has no link, the app just beeps
 - Any other site supported by yt-dlp works too (Twitch and more)
+
+#### m3u8 (HLS)
+
+Downloads an m3u8 video split into many segments and joins it into a single mp4.
+
+- m3u8 URL : copy it and press `⌘V`, like any other video. When there are several qualities, the best one is picked
+- m3u8 file : drag a local `.m3u8` or `.m3u` file onto the window, or use "파일 > m3u8 파일 열기…" (File > Open m3u8 File, `⌘O`).
+  Segments, sub-playlists and keys given as paths relative to the file are followed
+- File name : m3u8 has no title, so the name at the end of the URL (`master`, `index`, …) is used, with the start time added
+  so names do not collide (`master 20261205-010054.mp4`)
+- Common AES-128 encryption is handled, but DRM-protected videos (Netflix and the like) cannot be downloaded
+- A live m3u8 never ends, so it downloads until the stream ends. Cancel to stop it
+- Dragging a link from the browser onto the window works the same as pasting it
 - If a download fails, it retries once with your Chrome login cookies while posing as Chrome. This covers videos that need a login and sites with bot protection
   (the first time, macOS asks to allow access to "Chrome Safe Storage" in the keychain; choose "Always Allow")
 - Pages where the video URL only appears after pressing play or after an ad ends are not supported (the page is read, not run)

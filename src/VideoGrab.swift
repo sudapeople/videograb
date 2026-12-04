@@ -3,6 +3,7 @@ import AppKit
 import ServiceManagement
 import UserNotifications
 import CryptoKit
+import UniformTypeIdentifiers
 import os
 
 // 저장 위치 기본값. 사용자가 바꾸면 UserDefaults "outputDir" 에 남는다.
@@ -146,6 +147,10 @@ struct VideoGrabApp: App {
         .keyboardShortcut("1")
         .commands {
             // ⌘V: 글자 입력칸에 커서가 있으면 평소처럼 붙여넣고, 아니면 클립보드의 링크를 받는다.
+            CommandGroup(replacing: .newItem) {
+                Button("m3u8 파일 열기…") { store.openPlaylistFiles() }
+                    .keyboardShortcut("o")
+            }
             CommandGroup(replacing: .pasteboard) {
                 Button("오려두기") { NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: nil) }
                     .keyboardShortcut("x")
@@ -214,6 +219,19 @@ final class DownloadItem: Identifiable {
     var lastError: String?
     var process: Process?
     var withBrowser = false     // 크롬 쿠키·브라우저 위장으로 다시 받는 중
+    /// 항목을 만든 시각. m3u8 처럼 제목이 없는 영상의 파일 이름에 붙인다. 다시 받기·이어서 받기에도
+    /// 같은 값을 써야 받던 조각(.part)을 이어 받는다.
+    var stamp = DownloadItem.makeStamp()
+
+    static func makeStamp() -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyyMMdd-HHmmss"
+        return f.string(from: .now)
+    }
+
+    /// 내 맥에 있는 m3u8 파일을 받는 항목
+    var isLocalFile: Bool { url.hasPrefix("file://") }
 
     init(url: String, folder: String? = nil, archive: String? = nil, batchName: String? = nil) {
         self.url = url
@@ -230,16 +248,18 @@ final class DownloadItem: Identifiable {
         let batchName: String?
         let channelName: String?
         let title: String?
+        var stamp: String? = nil
     }
 
     var saved: Saved {
-        Saved(url: url, folder: folder, archive: archive, batchName: batchName, channelName: channelName, title: title)
+        Saved(url: url, folder: folder, archive: archive, batchName: batchName, channelName: channelName, title: title, stamp: stamp)
     }
 
     convenience init(_ saved: Saved) {
         self.init(url: saved.url, folder: saved.folder, archive: saved.archive, batchName: saved.batchName)
         channelName = saved.channelName
         title = saved.title
+        if let stamp = saved.stamp { self.stamp = stamp }
     }
 
     func handle(_ line: String) {
@@ -284,6 +304,120 @@ final class DownloadStore {
                 start(DownloadItem(url: url))
             }
         }
+    }
+
+    // MARK: m3u8 파일
+
+    static let scratchPrefix = "VideoGrab-m3u8-"
+
+    /// yt-dlp 는 file:// 재생목록 안의 상대 경로(조각, 하위 목록, 암호 키)를 따라가지 못한다.
+    /// 그래서 재생목록을 임시 폴더에 고쳐 쓰고, 상대 경로를 모두 절대 file:// 주소로 바꾼다.
+    /// 하위 재생목록도 내 맥에 있으면 같은 식으로 고쳐 쓴다(깊이 3 까지). 파일 이름은 그대로 둔다
+    /// (yt-dlp 가 그 이름을 제목으로 쓴다).
+    static func prepareLocalPlaylist(_ url: String) throws -> (url: URL, folder: URL) {
+        guard let source = URL(string: url), source.isFileURL else { throw UpdateError(message: "파일 주소가 아닙니다") }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(scratchPrefix + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        do {
+            var count = 0
+            func copy(_ file: URL, depth: Int) throws -> URL {
+                count += 1
+                let slot = count    // 하위 목록을 고쳐 쓰는 동안 count 가 바뀌므로 내 자리를 먼저 잡아 둔다
+                let text = try String(contentsOf: file, encoding: .utf8)
+                guard text.hasPrefix("#EXTM3U") || text.hasPrefix("\u{FEFF}#EXTM3U") else {
+                    throw UpdateError(message: "\(file.lastPathComponent) 은 m3u8 재생목록이 아닙니다")
+                }
+                let fixed = absolutize(text, base: file.deletingLastPathComponent()) { link in
+                    // 내 맥의 하위 재생목록이면 그것도 고쳐 쓴 사본을 가리키게 한다
+                    guard depth < 3, link.isFileURL, isPlaylistURL(link.absoluteString),
+                          FileManager.default.fileExists(atPath: link.path) else { return link }
+                    return (try? copy(link, depth: depth + 1)) ?? link
+                }
+                let sub = folder.appendingPathComponent(String(slot))
+                try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+                let out = sub.appendingPathComponent(file.lastPathComponent)
+                try fixed.write(to: out, atomically: true, encoding: .utf8)
+                return out
+            }
+            return (try copy(source, depth: 0), folder)
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+            throw error
+        }
+    }
+
+    /// 재생목록 글에서 주소 줄과 URI="..." 속성의 상대 경로를 base 기준 절대 주소로 바꾼다.
+    static func absolutize(_ text: String, base: URL, map: (URL) -> URL = { $0 }) -> String {
+        func resolve(_ link: String) -> String {
+            let trimmed = link.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { return link }
+            if trimmed.range(of: #"^[a-zA-Z][a-zA-Z0-9+.-]*:"#, options: .regularExpression) != nil {
+                guard let u = URL(string: trimmed) else { return link }
+                return map(u).absoluteString
+            }
+            guard let u = URL(string: trimmed, relativeTo: base) ?? URL(string: trimmed.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "", relativeTo: base) else { return link }
+            return map(u.absoluteURL).absoluteString
+        }
+        return text.split(separator: "\n", omittingEmptySubsequences: false).map { raw -> String in
+            let line = String(raw).replacingOccurrences(of: "\r", with: "")
+            if line.hasPrefix("#") {
+                guard let r = line.range(of: #"URI="[^"]*""#, options: .regularExpression) else { return line }
+                let value = String(line[r].dropFirst(5).dropLast())
+                return line.replacingCharacters(in: r, with: "URI=\"\(resolve(value))\"")
+            }
+            return line.trimmingCharacters(in: .whitespaces).isEmpty ? line : resolve(line)
+        }.joined(separator: "\n")
+    }
+
+    /// 지난 실행이 남긴 임시 재생목록 폴더를 지운다 (앱이 죽어서 못 지운 것)
+    static func sweepScratch() {
+        let tmp = FileManager.default.temporaryDirectory
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: tmp.path)) ?? []
+        for name in names where name.hasPrefix(scratchPrefix) {
+            try? FileManager.default.removeItem(at: tmp.appendingPathComponent(name))
+        }
+    }
+
+    /// 창에 끌어다 놓은 것, "m3u8 파일 열기" 로 고른 것을 받는다.
+    /// 내 맥의 파일은 m3u8·m3u 만, 웹 주소는 붙여넣기와 똑같이 다룬다.
+    func add(_ urls: [URL]) {
+        var skipped: [String] = []
+        for url in urls {
+            if url.isFileURL {
+                guard isPlaylistFile(url) else { skipped.append(url.lastPathComponent); continue }
+                let link = url.standardizedFileURL.absoluteString
+                if !items.contains(where: { $0.url == link && $0.isActive }) {
+                    // 받은 파일은 붙여넣기와 같은 저장 위치에 둔다
+                    start(DownloadItem(url: link))
+                }
+            } else if ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+                let link = url.absoluteString
+                if let channel = Self.channelURL(link) {
+                    addDraft = AddDraft(url: channel)
+                } else if !items.contains(where: { $0.url == link && $0.isActive }) {
+                    start(DownloadItem(url: link))
+                }
+            }
+        }
+        if !skipped.isEmpty {
+            alert = "m3u8 재생목록 파일만 받을 수 있습니다: " + skipped.joined(separator: ", ")
+        }
+    }
+
+    private func isPlaylistFile(_ url: URL) -> Bool {
+        ["m3u8", "m3u"].contains(url.pathExtension.lowercased())
+    }
+
+    /// "m3u8 파일 열기…" 창
+    func openPlaylistFiles() {
+        let panel = NSOpenPanel()
+        panel.title = "m3u8 파일 열기"
+        panel.prompt = "받기"
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = ["m3u8", "m3u"].compactMap { UTType(filenameExtension: $0) }
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK { add(panel.urls) }
     }
 
     func start(_ item: DownloadItem) {
@@ -402,10 +536,19 @@ final class DownloadStore {
 
     /// 파일명 = 영상 제목. 인스타그램·X 는 제목이 "Video by 계정" 처럼 서로 겹쳐서 영상 ID 를 붙인다.
     /// B 는 바이트 수 제한이다 (파일명 한도 255바이트).
-    static func nameTemplate(_ url: String) -> String {
+    static func nameTemplate(_ url: String, stamp: String = "") -> String {
         let host = URLComponents(string: url)?.host?.lowercased() ?? ""
         let needsID = ["instagram.com", "x.com", "twitter.com"].contains { host == $0 || host.hasSuffix("." + $0) }
+        // m3u8 은 제목이 없어 주소 끝의 파일 이름(master, index 등)이 제목이 되고, 서로 겹친다.
+        // 받기 시작한 시각을 붙여 겹치지 않게 한다.
+        if isPlaylistURL(url), !stamp.isEmpty { return "%(title).180B \(stamp).%(ext)s" }
         return needsID ? "%(title).180B [%(id)s].%(ext)s" : "%(title).200B.%(ext)s"
+    }
+
+    /// m3u8·m3u 재생목록 주소인지 (쿼리는 빼고 본다)
+    static func isPlaylistURL(_ url: String) -> Bool {
+        let path = (URLComponents(string: url)?.path ?? url).lowercased()
+        return path.hasSuffix(".m3u8") || path.hasSuffix(".m3u")
     }
 
     /// 그냥 받기에 실패한 링크를 크롬처럼 다시 받을지. 로그인해야 보이는 영상, 봇 차단 사이트용.
@@ -427,7 +570,7 @@ final class DownloadStore {
             "--merge-output-format", "mp4",
             "--no-mtime",                    // 파일 날짜 = 받은 날짜
             "-P", item.folder ?? Self.outputDir,
-            "-o", Self.nameTemplate(item.url),
+            "-o", Self.nameTemplate(item.url, stamp: item.stamp),
             "--newline", "--progress",
             "--print", "before_dl:TITLE %(title)s",
             "--print", "after_move:FILE %(filepath)s",
@@ -443,7 +586,24 @@ final class DownloadStore {
             // 키체인의 "Chrome Safe Storage" 접근을 묻는다 ("항상 허용" 을 누르면 다음부터 안 묻는다).
             args += ["--cookies-from-browser", "chrome", "--impersonate", "chrome"]
         }
-        guard let (p, pipe) = Self.ytdlp(args + [item.url]) else {
+        var target = item.url
+        var scratch: URL?           // 로컬 m3u8 을 고쳐 쓴 임시 폴더. 끝나면 지운다
+        if item.isLocalFile {
+            do {
+                let prepared = try Self.prepareLocalPlaylist(item.url)
+                target = prepared.url.absoluteString
+                scratch = prepared.folder
+            } catch {
+                let reason = (error as? UpdateError)?.message
+                    ?? (FileManager.default.fileExists(atPath: URL(string: item.url)?.path ?? "") ? "m3u8 재생목록이 아닙니다" : "파일이 없습니다")
+                item.status = .failed("m3u8 파일을 읽지 못했습니다. " + reason)
+                startNext()
+                return
+            }
+            args += ["--enable-file-urls"]
+        }
+        guard let (p, pipe) = Self.ytdlp(args + [target]) else {
+            if let scratch { try? FileManager.default.removeItem(at: scratch) }
             item.status = .failed("yt-dlp 가 없습니다. 터미널에서 brew install yt-dlp ffmpeg deno")
             return
         }
@@ -451,6 +611,7 @@ final class DownloadStore {
         do {
             try p.run()
         } catch {
+            if let scratch { try? FileManager.default.removeItem(at: scratch) }
             item.status = .failed(error.localizedDescription)
             return
         }
@@ -464,8 +625,9 @@ final class DownloadStore {
             // ponytail: 50ms 폴링. 출력이 끝난 뒤라 대개 첫 확인에서 끝난다.
             while p.isRunning { try? await Task.sleep(for: .milliseconds(50)) }
             item.process = nil
+            if let scratch { try? FileManager.default.removeItem(at: scratch) }
             if Self.shouldRetryWithBrowser(code: p.terminationStatus, status: item.status,
-                                           isChannel: item.archive != nil, already: withBrowser) {
+                                           isChannel: item.archive != nil || item.isLocalFile, already: withBrowser) {
                 run(item, withBrowser: true)
                 return
             }
@@ -742,6 +904,7 @@ final class DownloadStore {
     init() {
         // 지난 실행이 강제 종료로 남긴 yt-dlp 를 먼저 거둔다. 같은 조각 파일을 두 프로세스가 쓰지 않게.
         Self.sweepOrphans()
+        Self.sweepScratch()
         restoreQueue()
         scheduleWatch()
         scheduleUpdateCheck()
@@ -1132,9 +1295,15 @@ final class DownloadStore {
         precondition(!shouldRetryWithBrowser(code: 1, status: .cancelled, isChannel: false, already: false))
         precondition(!shouldRetryWithBrowser(code: 1, status: .running, isChannel: true, already: false))
         precondition(!shouldRetryWithBrowser(code: 1, status: .running, isChannel: false, already: true))
-        let saved = DownloadItem.Saved(url: "u", folder: "f", archive: "a", batchName: nil, channelName: "c", title: "t")
+        precondition(isPlaylistURL("https://a.com/x/master.m3u8?token=1") && isPlaylistURL("file:///a/index.M3U8"))
+        precondition(!isPlaylistURL("https://www.youtube.com/watch?v=l5UC2--WFq8"))
+        precondition(nameTemplate("https://a.com/master.m3u8", stamp: "20261205-010203") == "%(title).180B 20261205-010203.%(ext)s")
+        let fixed = absolutize("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:10,\nseg 1.ts\nhttps://cdn/x.ts\n\n",
+                               base: URL(fileURLWithPath: "/tmp/v/", isDirectory: true))
+        precondition(fixed == "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"file:///tmp/v/key.bin\"\n#EXTINF:10,\nfile:///tmp/v/seg%201.ts\nhttps://cdn/x.ts\n\n", fixed)
+        let saved = DownloadItem.Saved(url: "u", folder: "f", archive: "a", batchName: nil, channelName: "c", title: "t", stamp: "s")
         let back = DownloadItem(try! JSONDecoder().decode(DownloadItem.Saved.self, from: JSONEncoder().encode(saved)))
-        precondition(back.url == "u" && back.archive == "a" && back.isAuto && back.channelName == "c" && back.title == "t")
+        precondition(back.url == "u" && back.archive == "a" && back.isAuto && back.channelName == "c" && back.title == "t" && back.stamp == "s")
         precondition(isNewer("1.10", than: "1.9") && isNewer("2.0", than: "1.99") && !isNewer("1.3", than: "1.3"))
         var channel = Channel(id: "UCx", name: "x", url: "u", folder: "f", baseline: [], addedAt: .now)
         precondition(channel.autoKinds == Set(Kind.allCases))    // 기록이 없으면 모두 켜짐
@@ -1159,7 +1328,7 @@ struct ContentView: View {
                 ContentUnavailableView {
                     Label("링크를 붙여넣으세요", systemImage: "arrow.down.circle")
                 } description: {
-                    Text("유튜브·인스타그램·X 영상 주소를 복사한 뒤 이 창에서 ⌘V 를 누르면\n최고 화질로 바로 받습니다.\n유튜브 채널은 채널 관리(⌘2)에서 등록합니다.")
+                    Text("유튜브·인스타그램·X 영상이나 m3u8 주소를 복사한 뒤 이 창에서 ⌘V 를 누르면\n최고 화질로 바로 받습니다. m3u8 파일은 이 창에 끌어다 놓거나 ⌘O 로 엽니다.\n유튜브 채널은 채널 관리(⌘2)에서 등록합니다.")
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -1171,6 +1340,11 @@ struct ContentView: View {
             footer
         }
         .frame(minWidth: 520, minHeight: 300)
+        // m3u8 파일이나 브라우저의 링크를 끌어다 놓으면 받는다
+        .dropDestination(for: URL.self) { urls, _ in
+            store.add(urls)
+            return !urls.isEmpty
+        }
         .onAppear {
             StatusItemController.openWindow = { openWindow(id: $0) }
             // 로그인 때처럼 창 없이 시작하는 경우: 창이 한 번 떠서 위의 창 여는 동작을 받아 둔 뒤 닫는다.
